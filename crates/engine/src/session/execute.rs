@@ -828,22 +828,79 @@ mod tests {
     }
 
     #[test]
-    fn start_u_and_undo_refused_by_refclose_barrier_keep_waiting_command_alive() {
+    fn start_u_refused_by_refclose_barrier_keeps_waiting_command_alive() {
         let mut s = Session::new();
         s.execute("line", &json!({ "points": [[0, 0], [10, 0]] })).unwrap();
         push_refclose_save_barrier(&mut s);
         start_copy_at_base_point(&mut s);
 
-        for cmd in ["u", "undo"] {
-            let err = s.start(cmd).unwrap_err().to_string();
-            assert!(err.contains("saved to") && err.contains("site.dxf"), "{cmd}: {err}");
-            assert!(s.running.is_some(), "refused start({cmd:?}) must leave COPY waiting");
-        }
+        let err = s.start("u").unwrap_err().to_string();
+        assert!(err.contains("saved to") && err.contains("site.dxf"), "{err}");
+        assert!(s.running.is_some(), "refused start(\"u\") must leave COPY waiting");
 
         // The waiting COPY command can still complete normally.
         s.cmdline("0,0 5,0 ").unwrap();
         assert!(s.running.is_none(), "COPY completed: {}", s.prompt_text());
         assert_eq!(s.doc().unwrap().model.len(), 2);
+    }
+
+    #[test]
+    fn start_undo_with_refclose_barrier_opens_prompt_and_allows_non_undo_options() {
+        // Mark succeeds at the UNDO prompt after cancelling the waiting no-edit COPY command.
+        let mut s = Session::new();
+        s.execute("line", &json!({ "points": [[0, 0], [10, 0]] })).unwrap();
+        push_refclose_save_barrier(&mut s);
+        let entities_before = s.doc().unwrap().model.len();
+        let undo_before = s.state().unwrap().undo.len();
+        start_copy_at_base_point(&mut s);
+
+        s.start("undo").unwrap();
+        assert_eq!(s.running.as_ref().map(|r| r.id.as_str()), Some("undo"), "UNDO should open its prompt");
+        assert!(s.prompt_text().contains("Control") && s.prompt_text().contains("Mark"), "{}", s.prompt_text());
+        s.cmdline("Mark").unwrap();
+        assert!(s.running.is_none(), "UNDO Mark should finish: {}", s.prompt_text());
+        assert_eq!(s.state().unwrap().undo_marks(), 1);
+        assert_eq!(s.state().unwrap().undo.len(), undo_before);
+        assert_eq!(s.doc().unwrap().model.len(), entities_before);
+
+        // Control succeeds at the UNDO prompt under the same conditions.
+        let mut s = Session::new();
+        s.execute("line", &json!({ "points": [[0, 0], [10, 0]] })).unwrap();
+        push_refclose_save_barrier(&mut s);
+        start_copy_at_base_point(&mut s);
+
+        s.start("undo").unwrap();
+        assert_eq!(s.running.as_ref().map(|r| r.id.as_str()), Some("undo"));
+        s.cmdline("Control").unwrap();
+        assert!(s.running.is_some(), "UNDO Control waits for option: {}", s.prompt_text());
+        s.cmdline("One").unwrap();
+        assert!(s.running.is_none(), "UNDO Control One should finish: {}", s.prompt_text());
+        assert_eq!(s.state().unwrap().undo_ctl.control, crate::undoctl::Control::One);
+        // Control::One retains only the most recent undo entry.
+        assert_eq!(s.state().unwrap().undo.len(), 1);
+        assert_eq!(s.doc().unwrap().model.len(), entities_before);
+
+        // Count and Back still enforce the REFCLOSE Save barrier at execution time.
+        for inputs in [&["1"][..], &["Back", "Yes"][..]] {
+            let mut s = Session::new();
+            s.execute("line", &json!({ "points": [[0, 0], [10, 0]] })).unwrap();
+            push_refclose_save_barrier(&mut s);
+            start_copy_at_base_point(&mut s);
+
+            s.start("undo").unwrap();
+            let log_start = s.log.len();
+            for input in inputs {
+                s.cmdline(input).unwrap();
+            }
+            assert!(s.running.is_none(), "{inputs:?} should finish UNDO: {}", s.prompt_text());
+            assert!(
+                s.log[log_start..].iter().any(|m| m.contains("saved to") && m.contains("site.dxf")),
+                "{inputs:?} must report the REFCLOSE barrier: {:?}",
+                &s.log[log_start..]
+            );
+            assert_eq!(s.state().unwrap().undo.len(), undo_before, "{inputs:?} must not undo past barrier");
+            assert_eq!(s.doc().unwrap().model.len(), entities_before, "{inputs:?} must leave model unchanged");
+        }
     }
 
     #[test]
@@ -861,7 +918,7 @@ mod tests {
     }
 
     #[test]
-    fn start_u_and_undo_refused_by_refclose_barrier_keep_paused_lisp_routine_alive() {
+    fn start_u_refused_by_refclose_barrier_keeps_paused_lisp_routine_alive() {
         let mut s = Session::new();
         s.execute("line", &json!({ "points": [[0, 0], [10, 0]] })).unwrap();
         s.lisp_eval(r#"(defun *error* (msg) (command "LINE" "0,5" "10,5" ""))"#, false, true, Vec::new()).unwrap();
@@ -870,13 +927,11 @@ mod tests {
         s.lisp_eval(r#"(command "COPY" "L" "" pause)"#, false, false, Vec::new()).unwrap();
         assert!(s.running.is_some() && s.lisp_running());
 
-        for cmd in ["u", "undo"] {
-            let err = s.start(cmd).unwrap_err().to_string();
-            assert!(err.contains("saved to") && err.contains("site.dxf"), "{cmd}: {err}");
-            assert!(s.running.is_some(), "refused start({cmd:?}) must keep COPY waiting");
-            assert!(s.lisp_running(), "refused start({cmd:?}) must not abort the paused LISP routine");
-            assert_eq!(s.doc().unwrap().model.len(), entities_before, "refused start({cmd:?}) must not run *error*");
-        }
+        let err = s.start("u").unwrap_err().to_string();
+        assert!(err.contains("saved to") && err.contains("site.dxf"), "{err}");
+        assert!(s.running.is_some(), "refused start(\"u\") must keep COPY waiting");
+        assert!(s.lisp_running(), "refused start(\"u\") must not abort the paused LISP routine");
+        assert_eq!(s.doc().unwrap().model.len(), entities_before, "refused start(\"u\") must not run *error*");
     }
 
     #[test]
